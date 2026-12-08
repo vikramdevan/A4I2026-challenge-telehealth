@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Mississippi Delta Telehealth & Post-Closure Triage Assistant · A4I 2026</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- Top Executive Bar -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">MS</div>
+      <div>
+        <h1>Mississippi Delta Post-Closure Triage &amp; Broadband Equity Planner</h1>
+        <div class="brand-sub">
+          Leflore · Coahoma · Bolivar · Washington · Sunflower Counties (+ Hinds Urban Comparator) · BigQuery Dataset <code>ms_a4i_telehealth</code>
+        </div>
+      </div>
+    </div>
+    <div class="top-badges">
+      <span class="pill live" id="live-status-pill">● Live BigQuery ML + ADK + MCP</span>
+      <span class="pill">Track: 🏥 Post-Facility Closure (18 Closures)</span>
+      <span class="pill">FIPS 28 · 47 Rural + 18 Urban Tracts</span>
+    </div>
+  </header>
+
+  <!-- Live KPI Strip -->
+  <section class="kpi-strip">
+    <div class="kpi-card">
+      <div class="kpi-label">Grant Allocation</div>
+      <div class="kpi-value" id="kpi-allocated">$1,800,000</div>
+      <div class="kpi-sub" id="kpi-tracts-sub">Loading funded Delta tracts...</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Board 100%-Tablets Waste Avoided</div>
+      <div class="kpi-value" id="kpi-waste" style="color: var(--danger);">--</div>
+      <div class="kpi-sub" id="kpi-waste-sub">0 tablets sent to dead zones in AI plan</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">25 km Closure Impact Zone</div>
+      <div class="kpi-value" id="kpi-closure-zone">--</div>
+      <div class="kpi-sub">Greenwood Leflore (2023) &amp; Quitman Hosp. (2016) + 16 sites</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">BigQuery ML Honesty (ML.EVALUATE)</div>
+      <div class="kpi-value" id="kpi-r2">R² = --</div>
+      <div class="kpi-sub" id="kpi-r2-sub">0 leaked checkup cols · 0 audit_* race features</div>
+    </div>
+  </section>
+
+  <!-- Main Workspace -->
+  <main class="workspace">
+    <div class="main-panel">
+      <!-- Live Budget & Constraint Simulator Bar -->
+      <div class="controls-bar">
+        <div class="ctrl-group">
+          <label>Grant Budget Ceiling: <strong id="budget-val">$1,800,000</strong></label>
+          <div class="ctrl-inline">
+            <input type="range" id="ctrl-budget" min="250000" max="3500000" step="50000" value="1800000" style="width: 155px;" />
+          </div>
+        </div>
+
+        <div class="ctrl-group">
+          <label>Geographic Scope</label>
+          <select id="ctrl-scope">
+            <option value="all_rural">All 47 Rural Delta Tracts</option>
+            <option value="closure_25km">25 km Closure Impact Zone Only</option>
+            <option value="Leflore">Leflore County (Greenwood Closure)</option>
+            <option value="Coahoma">Coahoma County (Quitman Catchment)</option>
+            <option value="Bolivar">Bolivar County</option>
+            <option value="Washington">Washington County</option>
+            <option value="Sunflower">Sunflower County</option>
+            <option value="include_urban">All 65 MS Tracts (+ Hinds Urban)</option>
+          </select>
+        </div>
+
+        <div class="ctrl-group">
+          <label>Tablet Tract Cap</label>
+          <select id="ctrl-tablet-cap">
+            <option value="-1">No Cap (Guardrail Only)</option>
+            <option value="15">Cap at 15 Tracts</option>
+            <option value="10">Cap at 10 Tracts</option>
+            <option value="5">Cap at 5 Tracts</option>
+            <option value="0">0 Tablets (Infra/Vans Only)</option>
+          </select>
+        </div>
+
+        <div class="ctrl-group">
+          <label>Min FQHC Kiosks (&le;10 km)</label>
+          <select id="ctrl-min-kiosk">
+            <option value="0">0 Minimum</option>
+            <option value="3">At least 3 Kiosks</option>
+            <option value="5">At least 5 Kiosks</option>
+          </select>
+        </div>
+
+        <div class="preset-btns">
+          <button class="btn btn-primary" data-preset="default">$1.8M Board Default</button>
+          <button class="btn" data-preset="cap15">Cap 15 Tablets + 3 Kiosks</button>
+          <button class="btn" data-preset="closure500k">$500k 25km Closure Triage</button>
+        </div>
+      </div>
+
+      <!-- Navigation Tabs -->
+      <nav class="tabs-nav">
+        <button class="tab-btn active" data-tab="tab-map">🗺️ Delta Triage Map &amp; Priority Tracts</button>
+        <button class="tab-btn" data-tab="tab-counterfactual">⚖️ Why 100% Tablets Fails ($1.8M Mix)</button>
+        <button class="tab-btn" data-tab="tab-rigor">🔬 BQML Rigor, Leakage &amp; Provenance</button>
+        <button class="tab-btn" data-tab="tab-equity">🛡️ Equity Audit &amp; Grant Board Memo</button>
+      </nav>
+
+      <!-- TAB 1: Map + Tract Inspector + Ranked Allocation Table -->
+      <section class="tab-pane active" id="tab-map">
+        <div class="map-inspector-grid">
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">Spatial GIS Triage Map (Polygons + 18 Closures + Safety-Net Clinics)</h2>
+              <label style="font-size: 11.5px; display:flex; align-items:center; gap:5px; cursor:pointer;">
+                <input type="checkbox" id="toggle-25km-rings" checked /> Show 25 km Closure Buffers
+              </label>
+            </div>
+            <div id="delta-map"></div>
+            <div class="map-legend">
+              <span class="legend-item"><span class="swatch" style="background:#d97706;"></span> Mobile Clinic Van ($95k)</span>
+              <span class="legend-item"><span class="swatch" style="background:#2563eb;"></span> Wireline Subsidy ($85k)</span>
+              <span class="legend-item"><span class="swatch" style="background:#0d9488;"></span> Telehealth Kiosk ($55k)</span>
+              <span class="legend-item"><span class="swatch" style="background:#7c3aed;"></span> Cellular Tablet Kit ($35k)</span>
+              <span class="legend-item"><span class="swatch" style="background:#cbd5e1;"></span> Unfunded / Comparator</span>
+              <span class="legend-item"><span class="swatch" style="background:#dc2626; border-radius:50%;"></span> Closed Hospital/Clinic (18)</span>
+              <span class="legend-item"><span class="swatch" style="background:#059669; border-radius:50%;"></span> Active Safety-Net FQHC/CAH</span>
+            </div>
+          </div>
+
+          <!-- Per-Tract ML.EXPLAIN_PREDICT Inspector -->
+          <div class="card" id="tract-inspector">
+            <div class="card-header">
+              <h2 class="card-title">Tract Barrier Attribution (`ML.EXPLAIN_PREDICT`)</h2>
+              <span class="iv-badge iv-unfunded" id="insp-badge">Select a Tract</span>
+            </div>
+            <div id="insp-body">
+              <p style="color: var(--ink-muted);">Click any census tract on the map or in the ranked priority table below to inspect its empirical routine checkup shortfall, top 3 <code>ML.EXPLAIN_PREDICT</code> drivers, 25 km closure proximity, and Phase 4 triage guardrail decision.</p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Ranked Priority Allocation Table -->
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title" id="alloc-table-title">Ranked Intervention Allocation Plan</h2>
+            <span style="font-size: 11.5px; color: var(--ink-muted);">Click any row to zoom &amp; inspect <code>ML.EXPLAIN_PREDICT</code> attributions</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Rank</th>
+                  <th>Tract GEOID</th>
+                  <th>County</th>
+                  <th>Pred. Gap</th>
+                  <th>Top <code>ML.EXPLAIN_PREDICT</code> Driver</th>
+                  <th>Unserved BSL</th>
+                  <th>No Device</th>
+                  <th>Safety-Net / Closure</th>
+                  <th>Matched Intervention</th>
+                  <th>Cost</th>
+                </tr>
+              </thead>
+              <tbody id="alloc-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: Counterfactual Comparison & County Breakdown -->
+      <section class="tab-pane" id="tab-counterfactual">
+        <div class="compare-grid">
+          <div class="card cf-bad" id="cf-bad-card"></div>
+          <div class="card cf-good" id="cf-good-card"></div>
+        </div>
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">County-by-County Allocation Across the 5 Rural Delta Counties</h2>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>County</th>
+                  <th>Funded Tracts</th>
+                  <th>Mobile Vans ($95k)</th>
+                  <th>Wireline Subsidies ($85k)</th>
+                  <th>Telehealth Kiosks ($55k)</th>
+                  <th>Cellular Tablet Kits ($35k)</th>
+                  <th>Total Grant Spend</th>
+                </tr>
+              </thead>
+              <tbody id="county-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: BigQuery ML Rigor, Leakage Hygiene & Data Provenance -->
+      <section class="tab-pane" id="tab-rigor">
+        <div class="compare-grid">
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">Honest Model Family Comparison (<code>ML.EVALUATE</code>)</h2>
+            </div>
+            <div id="rigor-eval-box"></div>
+          </div>
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">Global Feature Importance (<code>ML.GLOBAL_EXPLAIN</code>)</h2>
+            </div>
+            <div id="rigor-global-box"></div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">Three Mandatory Hygiene Proofs &amp; Plain-Words Data Provenance</h2>
+          </div>
+          <div id="rigor-hygiene-box"></div>
+        </div>
+      </section>
+
+      <!-- TAB 4: Post-Output Equity Audit & Board Justification Memo -->
+      <section class="tab-pane" id="tab-equity">
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">Post-Output Demographic Equity Audit (<code>audit_*</code> Joined Strictly Post-Prediction)</h2>
+            <span class="iv-badge iv-telehealth_kiosk">0 Race Features in Training</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Cohort</th>
+                  <th>Tracts</th>
+                  <th>Residents</th>
+                  <th>Poverty Rate</th>
+                  <th>Zero-Vehicle</th>
+                  <th>Unserved BSLs</th>
+                  <th>No Home Internet</th>
+                  <th>Black Share</th>
+                  <th>Hispanic Share</th>
+                  <th>Indigenous Share</th>
+                </tr>
+              </thead>
+              <tbody id="equity-tbody"></tbody>
+            </table>
+          </div>
+          <p id="equity-note" style="font-size: 12px; color: var(--ink-muted); margin: 10px 0 0;"></p>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">Friday Filing Packet — Two-Page Executive Grant Board Justification Memo</h2>
+            <div style="display:flex; gap:6px;">
+              <button class="btn" id="btn-copy-memo">📋 Copy Markdown</button>
+              <button class="btn btn-primary" id="btn-print-memo">🖨️ Print / Save PDF</button>
+            </div>
+          </div>
+          <div class="memo-box" id="memo-rendered"></div>
+        </div>
+      </section>
+    </div>
+
+    <!-- Right Docked Conversational ADK Planner Agent -->
+    <aside class="chat-panel">
+      <div class="chat-header">
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <strong style="font-size: 13.5px;">🤖 ADK Triage &amp; Grant Planner Agent</strong>
+          <span style="font-size: 10.5px; color: var(--ok); font-weight:700;">Gemini + BQ MCP</span>
+        </div>
+        <div style="font-size: 11.3px; color: var(--ink-muted); margin-top:2px;">
+          Calls live <code>ML.EXPLAIN_PREDICT</code>, <code>ST_DISTANCE</code>, &amp; BigQuery MCP tools
+        </div>
+      </div>
+
+      <div class="chat-prompts">
+        <button class="prompt-chip" data-q="Which rural Delta tracts within 25 km of closed hospitals have the biggest checkup gap, and why?">🏥 25 km hospital-closure triage</button>
+        <button class="prompt-chip" data-q="If we cap cellular tablets at 15 tracts and require at least 3 telehealth kiosks near FQHCs under $1.8M, who gets what?">📊 Cap tablets at 15 + 3 FQHC kiosks</button>
+        <button class="prompt-chip" data-q="Compare a Delta tract that gets cellular tablet kits against a double-jeopardy tract that gets a mobile clinic van using ML.EXPLAIN_PREDICT.">⚖️ Why Tract A = Tablets vs Tract B = Van?</button>
+        <button class="prompt-chip" data-q="How accurate is checkup_gap_model vs checkup_gap_boosted_tree, and how do we verify zero target leakage and zero race features?">🔬 Model R² &amp; leakage proof</button>
+        <button class="prompt-chip" data-q="Run the post-output Equity Audit comparing funded tracts against all 47 rural Delta tracts and 18 urban Hinds comparator tracts.">🛡️ Run Equity Audit</button>
+      </div>
+
+      <div class="chat-messages" id="chat-messages">
+        <div class="msg agent">
+          <strong>Ready for Friday's $1.8M Mississippi Delta Grant Filing.</strong><br/>
+          Ask me in plain language to triage tracts near the <strong>18 facility closures</strong> (including <em>Greenwood Leflore Hospital</em> &amp; <em>Quitman County Hospital</em>), test tablet caps or custom budgets, inspect per-tract <code>ML.EXPLAIN_PREDICT</code> barrier attributions, or audit who the plan serves.
+        </div>
+      </div>
+
+      <form class="chat-input-row" id="chat-form">
+        <input type="text" id="chat-input" placeholder="Ask the ADK Planner Agent..." autocomplete="off" />
+        <button type="submit" class="btn btn-primary" id="chat-send">Ask</button>
+      </form>
+    </aside>
+  </main>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>
