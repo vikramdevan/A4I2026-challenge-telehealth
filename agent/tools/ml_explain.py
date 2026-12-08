@@ -63,6 +63,7 @@ def query_ml_explain_predict(
       top_feature_attributions[SAFE_OFFSET(2)].feature AS top_barrier_3,
       ROUND(top_feature_attributions[SAFE_OFFSET(2)].attribution, 3) AS barrier_3_weight,
       f.unserved_bsl_share,
+      f.no_internet_share,
       f.cellular_only_share,
       f.no_device_share,
       f.no_vehicle_share,

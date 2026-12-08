@@ -215,6 +215,7 @@ def handle_planning_request(
     # 3. Phase 1: Match interventions and allocate budget in priority order
     spent = 0.0
     tablet_count = 0
+    kiosk_count = 0
 
     for t in tracts:
         geoid = t["census_tract_geoid"]
@@ -226,6 +227,7 @@ def handle_planning_request(
             t.get("top_barrier_3")
         ]
         unserved = float(t.get("unserved_bsl_share") or 0.0)
+        no_net = float(t.get("no_internet_share") or 0.0)
         cell_only = float(t.get("cellular_only_share") or 0.0)
         no_dev = float(t.get("no_device_share") or 0.0)
         no_veh = float(t.get("no_vehicle_share") or 0.0)
@@ -234,6 +236,10 @@ def handle_planning_request(
         uninsured_pct = t.get("uninsured_adults_pct")
         no_dev_count = int(t.get("hh_no_computing_device_count") or 0)
         unserved_bsl_count = int(t.get("unserved_bsl_under_25_3_count") or 0)
+
+        # Broadband / Cellular Dead-Zone safety guardrail:
+        is_dead_zone = bool(unserved >= 0.27 or no_net >= 0.19)
+        tablet_viable = bool(not is_dead_zone and cell_only >= 0.22)
 
         if max_closure_distance_km and not is_closure:
             continue
@@ -250,7 +256,37 @@ def handle_planning_request(
             actual_gap_pct_pts=actual_gap,
             uninsured_adults_pct=uninsured_pct,
             unserved_bsl_count=unserved_bsl_count,
+            tablet_connectivity_viable=tablet_viable,
+            is_dead_zone=is_dead_zone,
+            no_internet_share=no_net,
         )
+
+        # Enforce minimum kiosk constraint near FQHCs if specified (TC-SIM-05)
+        if (
+            min_kiosk_near_fqhc > 0
+            and kiosk_count < min_kiosk_near_fqhc
+            and nearest_fqhc <= 15.0
+            and actual_gap > 0.0
+            and decision["intervention"] != "Community Telehealth Kiosk"
+        ):
+            decision = {
+                "tier": "Tier 3: Anchor Site",
+                "intervention": "Community Telehealth Kiosk",
+                "unit_cost": KIOSK_UNIT_COST,
+                "cost_basis": "Assumed: $12,000/kiosk (NM libraries)",
+                "justification": f"Mandated FQHC anchor site kiosk constraint ({kiosk_count + 1}/{min_kiosk_near_fqhc}); located {nearest_fqhc:.1f}km from safety-net clinic.",
+            }
+
+        # Enforce kiosk caps if specified
+        if max_kiosk_tracts is not None and decision["intervention"] == "Community Telehealth Kiosk":
+            if kiosk_count >= max_kiosk_tracts:
+                decision = {
+                    "tier": "Tier 5: Preventive Navigation",
+                    "intervention": "Community Health Worker Navigation",
+                    "unit_cost": CHW_UNIT_COST,
+                    "cost_basis": "Assumed: $5,000/tract (team estimate, unsourced)",
+                    "justification": f"Kiosk cap reached ({max_kiosk_tracts}); redirected to preventive care navigation.",
+                }
 
         # Enforce tablet caps if specified (from main)
         if max_tablet_tracts is not None and decision["intervention"] == "Cellular-Enabled Tablet Lending Kit":
@@ -258,11 +294,17 @@ def handle_planning_request(
                 decision = {
                     "tier": "Tier 5: Preventive Navigation",
                     "intervention": "Community Health Worker Navigation",
-                    "unit_cost": INTERVENTION_COSTS["Community Health Worker Navigation"],
+                    "unit_cost": CHW_UNIT_COST,
+                    "cost_basis": "Assumed: $5,000/tract (team estimate, unsourced)",
                     "justification": f"Tablet cap reached ({max_tablet_tracts}); redirected to preventive care navigation."
                 }
             else:
                 tablet_count += 1
+        elif decision["intervention"] == "Cellular-Enabled Tablet Lending Kit":
+            tablet_count += 1
+
+        if decision["intervention"] == "Community Telehealth Kiosk":
+            kiosk_count += 1
 
         tier = decision["tier"]
         interv = decision["intervention"]

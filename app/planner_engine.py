@@ -336,6 +336,13 @@ def optimize_allocation_plan(
     agent_plan = handle_planning_request(
         budget_limit=float(budget_usd),
         county_filter=normalized_counties,
+        max_tablet_tracts=max_tablet_tracts,
+        max_kiosk_tracts=max_kiosk_tracts,
+        max_van_tracts=max_van_tracts,
+        max_wireline_tracts=max_wireline_tracts,
+        min_kiosk_near_fqhc=min_kiosk_near_fqhc,
+        max_closure_distance_km=max_closure_distance_km,
+        include_urban_comparator=include_urban_comparator,
     )
 
     phase1_rows = agent_plan.get("phase1_table", [])

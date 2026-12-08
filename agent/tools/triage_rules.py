@@ -122,7 +122,13 @@ def match_tract_intervention(
         }
 
     # Rule 2: Device Lending Kit (Cellular Tablet)
-    elif cellular_only_share >= CELLULAR_ONLY_P67 and unserved_bsl_share < UNSERVED_BSL_P67:
+    # Connectivity Guardrail (TC-SIM-07): strictly require viable cellular coverage and zero broadband dead zones
+    elif (
+        cellular_only_share >= CELLULAR_ONLY_P67
+        and unserved_bsl_share < 0.27
+        and kwargs.get("tablet_connectivity_viable", True) is not False
+        and kwargs.get("is_dead_zone", False) is not True
+    ):
         res = {
             "tier": "Tier 2: Device Enablement",
             "intervention": "Cellular-Enabled Tablet Lending Kit",
