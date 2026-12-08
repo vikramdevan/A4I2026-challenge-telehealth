@@ -3,7 +3,8 @@
 > **Agents for Impact 2026 (A4I 2026)** — Mississippi Post-Facility Closure Triage & Allocation Assistant  
 > **Target State:** Mississippi (`MS`, FIPS `28`) — **Only state in scope**  
 > **BigQuery Schema:** `qwiklabs-gcp-00-bf8ffd42eeb5.ms_a4i_telehealth` — **Only schema used for this project**  
-> **Live Cloud Run App:** https://a4i-telehealth-agent-234163403341.us-central1.run.app
+> **Live Interactive Dashboard:** https://ms-telehealth-dashboard-234163403341.us-central1.run.app  
+> **Live Agent API Endpoint:** https://a4i-telehealth-agent-234163403341.us-central1.run.app
 
 ---
 

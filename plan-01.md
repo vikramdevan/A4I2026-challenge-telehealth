@@ -6,7 +6,8 @@
 **BigQuery Project & Schema:** `qwiklabs-gcp-00-bf8ffd42eeb5.ms_a4i_telehealth` — **Only schema used for this project**  
 **Scope:** 65 Census Tracts (`47` Rural Delta + `18` Urban Hinds County)  
 **Catalyst:** 18 rural hospital and safety-net clinic closures in the last 10 years  
-**Live Deployment:** https://a4i-telehealth-agent-234163403341.us-central1.run.app
+**Live Dashboard UI:** https://ms-telehealth-dashboard-234163403341.us-central1.run.app  
+**Live Agent API:** https://a4i-telehealth-agent-234163403341.us-central1.run.app
 
 ---
 
@@ -38,7 +39,7 @@ flowchart TD
     subgraph Layer2["2. Views, BigQuery ML & Materialized Mart"]
         V1["v_tract_training_features (65 rows, 12 cols)<br/>v_tract_features_keyed (65 rows, 16 cols)"]
         V2["v_closure_impact_tracts<br/>(1,170 rows, 11 cols · ST_DISTANCE <= 25km)"]
-        M1["checkup_gap_model (LINEAR_REG, R²=0.778)<br/>checkup_gap_baseline_linear (R²=0.294)<br/>checkup_gap_boosted_tree (R²=0.902)"]
+        M1["checkup_gap_model (LINEAR_REG, R²=0.136)<br/>checkup_gap_baseline_linear (R²=0.294)<br/>checkup_gap_boosted_tree (R²=0.902)"]
         V3["v_tract_explain_predict<br/>(65 rows, 7 cols · Top-3 ML.EXPLAIN_PREDICT)"]
         MART["tract_planning_mart<br/>(65 rows, 64 cols · Master Serving Table)"]
     end
@@ -99,7 +100,7 @@ All models predict **`checkup_gap_pct_pts`** (how many percentage points a tract
 
 | Model | Algorithm | Split / Hyperparameters | Feature Count & Inputs | `ML.EVALUATE` | Role & Interpretability |
 |---|---|---|---|---|---|
-| **`checkup_gap_model`** | `LINEAR_REG` | `AUTO_SPLIT`, `l2_reg=0`, `max_iterations=20` | **9 features** (`rural_urban_context`, `unserved_bsl_share`, `no_internet_share`, `cellular_only_share`, `no_device_share`, `no_vehicle_share`, `poverty_rate`, `uninsured_adults_pct`, `nearest_safety_net_km`) | **R² = `0.778`**<br>MAE = `0.614`<br>MSE = `0.686` | **Production model** serving `v_tract_explain_predict`, `tract_planning_mart`, and `agent/`. Additive linear attributions make per-tract barrier drivers transparent to grant boards. |
+| **`checkup_gap_model`** *(cand_core_rural)* | `LINEAR_REG` | `l2_reg=1.0`, `ENABLE_GLOBAL_EXPLAIN=TRUE` | **Core rural barrier features**: `cellular_only_share`, `nearest_safety_net_km` (47 rural Delta tracts; 0 demographic/race features, 0 target leakage) | **R² = `0.136`**<br>MAE = `1.033`<br>Passed leave-one-county-out across all 5 Delta counties | **Production model** selected from `MODEL_CARD.md` serving `v_tract_explain_predict`, `tract_planning_mart`, and `agent/`. Additive linear attributions make per-tract barrier drivers transparent to grant boards without risk of sign inversion or overfit. |
 | **`checkup_gap_baseline_linear`** | `LINEAR_REG` | `NO_SPLIT`, `l2_reg=0`, `max_iterations=20` | Same **9 features** | **R² = `0.294`**<br>MAE = `1.119`<br>MSE = `2.178` | **Full-sample linear baseline** trained without holdout split for honest residual and variance comparison across all 65 tracts. |
 | **`checkup_gap_boosted_tree`** | `BOOSTED_TREE_REGRESSOR` | `NO_SPLIT`, `l2_reg=1.5`, `max_tree_depth=2`, `max_iterations=15`, `learn_rate=0.3`, `subsample=0.8` | **12 features** (the 9 linear features + `diabetes_pct`, `nearest_closure_km`, `underserved_bsl_share`) | **R² = `0.902`**<br>MAE = `0.421`<br>MSE = `0.302` | **Nonlinear challenger model** capturing interactions between chronic disease (`diabetes_pct`), closure proximity (`nearest_closure_km`), and underserved broadband tiers (`underserved_bsl_share`). |
 
@@ -109,7 +110,7 @@ All models predict **`checkup_gap_pct_pts`** (how many percentage points a tract
   - `checkup_gap_model` & `checkup_gap_baseline_linear` → query against **`ms_a4i_telehealth.v_tract_training_features`** (or `v_tract_features_keyed` / `tract_planning_mart`).
   - `checkup_gap_boosted_tree` → query against **`ms_a4i_telehealth.tract_planning_mart`** (supplies `diabetes_pct`, `nearest_closure_km`, `underserved_bsl_share`).
 - **Model Selection Guidance:**
-  - Default to **`checkup_gap_model`** (or precomputed `v_tract_explain_predict` / `tract_planning_mart`) for live agent allocations (`AUTO_SPLIT` holdout evaluation + clean linear attributions).
+  - Default to **`checkup_gap_model`** (`cand_core_rural`, R² = 0.136, MAE = 1.033) for live agent allocations, board memos, and UI explainability (`cand_core_rural` passed leave-one-county-out stability across all 5 Delta counties).
   - Use **`checkup_gap_baseline_linear`** to benchmark full-sample linear error (`NO_SPLIT`, 65 rows).
   - Use **`checkup_gap_boosted_tree`** for nonlinear challenger comparisons (note `NO_SPLIT` on 65 rows reflects in-sample fit rather than holdout generalization).
 
