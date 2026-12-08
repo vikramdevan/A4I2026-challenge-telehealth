@@ -154,4 +154,4 @@ ORDER BY predicted_checkup_gap_pct_pts DESC;
 - [x] **M3:** Spatial closure view (`v_closure_impact_tracts`), live explainability view (`v_tract_explain_predict`), and master serving mart (`tract_planning_mart`) verified.
 - [x] **M4:** Decoupled `app/` web UI and `agent/` orchestration with zero recursive dependencies.
 - [x] **M5:** FastAPI dashboard & ADK agent deployed and verified live on Google Cloud Run.
-- [x] **M6:** Documentation (`README.md`, `MODEL_CARD.md`, `agent/README.md`, `plan01.md`) aligned 1:1 with `ms_a4i_telehealth`.
+- [x] **M6:** Documentation (`README.md`, `MODEL_CARD.md`, `agent/README.md`, `plan.md`) aligned 1:1 with `ms_a4i_telehealth`.
