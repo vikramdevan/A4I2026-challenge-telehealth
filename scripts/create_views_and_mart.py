@@ -37,18 +37,20 @@ def main():
         f"""
         CREATE OR REPLACE VIEW `{S}.v_tract_explain_predict` AS
         SELECT
-          census_tract_geoid,
-          county_name,
-          rural_urban_context,
-          ROUND(checkup_gap_pct_pts, 2) AS actual_checkup_gap_pct_pts,
-          ROUND(predicted_checkup_gap_pct_pts, 2) AS predicted_checkup_gap_pct_pts,
-          ROUND(baseline_prediction_value, 2) AS baseline_prediction_value,
-          top_feature_attributions
+          ep.census_tract_geoid,
+          acs.county_name,
+          ep.rural_urban_context,
+          ROUND(ep.checkup_gap_pct_pts, 2) AS actual_checkup_gap_pct_pts,
+          ROUND(ep.predicted_checkup_gap_pct_pts, 2) AS predicted_checkup_gap_pct_pts,
+          ROUND(ep.baseline_prediction_value, 2) AS baseline_prediction_value,
+          ep.top_feature_attributions
         FROM ML.EXPLAIN_PREDICT(
           MODEL `{S}.checkup_gap_model`,
           (SELECT * FROM `{S}.v_tract_training_features`),
           STRUCT(3 AS top_k_features)
-        )
+        ) AS ep
+        INNER JOIN `{S}.acs_income_and_device_ownership` AS acs
+          USING (census_tract_geoid)
         """,
     )
 
