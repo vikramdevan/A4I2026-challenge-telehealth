@@ -174,4 +174,4 @@ chmod +x deploy.sh
 ./deploy.sh
 ```
 
-See [plan-01.md](plan-01.md) for the full architecture diagram, live BigQuery SQL definitions, and implementation checklist.
+See [plan.md](plan.md) for the full architecture diagram, live BigQuery SQL definitions, and implementation checklist.
