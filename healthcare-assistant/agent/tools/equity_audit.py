@@ -48,7 +48,13 @@ def run_post_output_equity_audit(
             "disparity_analysis": "Empty cohort."
         }
 
-    tract_list_str = "','".join(selected_tract_ids)
+    sanitized_ids = [str(t).strip() for t in selected_tract_ids if str(t).strip()]
+    if not sanitized_ids:
+        return {
+            "summary": "No valid tracts selected for equity audit",
+            "cohort_size": 0,
+            "disparity_analysis": "Empty cohort."
+        }
 
     query = f"""
     WITH state_baseline AS (
@@ -69,12 +75,27 @@ def run_post_output_equity_audit(
         AVG(poverty_rate) AS plan_poverty_rate,
         AVG(SAFE_DIVIDE(hh_no_vehicle_count, total_households)) AS plan_no_vehicle_share
       FROM `{proj}.{ds}.acs_income_and_device_ownership`
-      WHERE census_tract_geoid IN ('{tract_list_str}')
+      WHERE census_tract_geoid IN UNNEST(@tract_ids)
     )
     SELECT * FROM prioritized_group CROSS JOIN state_baseline;
     """
 
-    results = client.query(query).to_dataframe().to_dict(orient="records")[0]
+    job_config = None
+    if bigquery is not None and hasattr(bigquery, "QueryJobConfig"):
+        job_config = bigquery.QueryJobConfig(
+            query_parameters=[
+                bigquery.ArrayQueryParameter("tract_ids", "STRING", sanitized_ids)
+            ]
+        )
+        query_job = client.query(query, job_config=job_config)
+    else:
+        import re
+        safe_ids = [re.sub(r"[^0-9a-zA-Z]", "", tid) for tid in sanitized_ids]
+        safe_joined = "','".join(safe_ids)
+        raw_query = query.replace("IN UNNEST(@tract_ids)", f"IN ('{safe_joined}')")
+        query_job = client.query(raw_query)
+
+    results = query_job.to_dataframe().to_dict(orient="records")[0]
     for k, v in list(results.items()):
         if (pd is not None and pd.isna(v)) or (isinstance(v, float) and (math.isnan(v) or math.isinf(v))):
             results[k] = 0.0

@@ -9,9 +9,6 @@ import time
 
 from google.cloud import bigquery
 
-_LOCAL_ADC = Path("/Users/boconnor/opt/anaconda3/envs/gcp-hackathon/gcloud/application_default_credentials.json")
-if not os.environ.get("GOOGLE_APPLICATION_CREDENTIALS") and _LOCAL_ADC.is_file():
-    os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = str(_LOCAL_ADC)
 
 PROJECT = os.environ.get("GOOGLE_CLOUD_PROJECT", "qwiklabs-gcp-00-bf8ffd42eeb5")
 DATASET = os.environ.get("A4I_DATASET", "ms_a4i_telehealth")

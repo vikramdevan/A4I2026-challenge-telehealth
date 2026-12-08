@@ -34,6 +34,8 @@ def query_ml_explain_predict(
 ) -> List[Dict[str, Any]]:
     """
     Queries ML.EXPLAIN_PREDICT against the checkup_gap_model and joins tract metadata.
+    Excludes Hinds (non-rural), keeps tracts with actual gap > 0 OR in a Delta closure zone,
+    and orders by actual checkup_gap_pct_pts + IF(is_closure, 1.0, 0) DESC.
     """
     proj = project_id or GOOGLE_CLOUD_PROJECT
     ds = dataset_id or BIGQUERY_DATASET
@@ -42,6 +44,13 @@ def query_ml_explain_predict(
     k_val = max(int(top_k), 3)
 
     query = f"""
+    WITH closure_flags AS (
+      SELECT
+        census_tract_geoid,
+        LOGICAL_OR(within_25km_impact_zone) AS is_closure
+      FROM `{proj}.{ds}.v_closure_impact_tracts`
+      GROUP BY census_tract_geoid
+    )
     SELECT
       f.census_tract_geoid,
       f.rural_urban_context,
@@ -59,20 +68,31 @@ def query_ml_explain_predict(
       f.no_vehicle_share,
       f.poverty_rate,
       f.uninsured_adults_pct,
-      f.nearest_safety_net_km
+      f.nearest_safety_net_km,
+      COALESCE(c.is_closure, FALSE) AS is_closure
     FROM ML.EXPLAIN_PREDICT(
       MODEL `{proj}.{ds}.checkup_gap_model`,
-      (SELECT * FROM `{proj}.{ds}.v_tract_training_features`),
+      (SELECT * FROM `{proj}.{ds}.v_tract_training_features` WHERE rural_urban_context = 'Rural'),
       STRUCT({k_val} AS top_k_features)
     ) f
-    ORDER BY predicted_checkup_gap_pct_pts DESC;
+    LEFT JOIN closure_flags c
+      ON f.census_tract_geoid = c.census_tract_geoid
+    WHERE f.checkup_gap_pct_pts > 0 OR COALESCE(c.is_closure, FALSE)
+    ORDER BY (f.checkup_gap_pct_pts + IF(COALESCE(c.is_closure, FALSE), 1.0, 0.0)) DESC;
     """
     preds_df = client.query(query).to_dataframe()
 
-    # Join county metadata from acs_income_and_device_ownership
+    # Join county metadata and counts from acs_income_and_device_ownership and fcc_broadband_coverage_by_tract
     meta_query = f"""
-    SELECT census_tract_geoid, county_name, county_fips
-    FROM `{proj}.{ds}.acs_income_and_device_ownership`
+    SELECT 
+      a.census_tract_geoid, 
+      a.county_name, 
+      a.county_fips,
+      a.hh_no_computing_device_count,
+      b.unserved_bsl_under_25_3_count
+    FROM `{proj}.{ds}.acs_income_and_device_ownership` a
+    LEFT JOIN `{proj}.{ds}.fcc_broadband_coverage_by_tract` b
+      ON a.census_tract_geoid = b.census_tract_geoid
     """
     meta_df = client.query(meta_query).to_dataframe()
     merged = preds_df.merge(meta_df, on="census_tract_geoid", how="left")
@@ -97,7 +117,7 @@ def check_closure_proximity(
 ) -> Dict[str, bool]:
     """
     Returns a dictionary mapping census_tract_geoid -> boolean indicating
-    whether the tract is within radius_km of any historical rural facility closure.
+    whether the tract is within radius_km of the 2 Delta-relevant closures (CLS-MS-01, CLS-MS-02).
     """
     proj = project_id or GOOGLE_CLOUD_PROJECT
     ds = dataset_id or BIGQUERY_DATASET
@@ -108,7 +128,8 @@ def check_closure_proximity(
     SELECT DISTINCT a.census_tract_geoid
     FROM `{proj}.{ds}.acs_income_and_device_ownership` a
     CROSS JOIN `{proj}.{ds}.historical_facility_closures_10yr` c
-    WHERE ST_DISTANCE(ST_CENTROID(a.tract_geom), c.closure_geom) <= {meters}
+    WHERE c.closure_event_id IN ('CLS-MS-01', 'CLS-MS-02')
+      AND ST_DISTANCE(ST_CENTROID(a.tract_geom), c.closure_geom) <= {meters}
     """
     df = client.query(query).to_dataframe()
     closure_set = set(df["census_tract_geoid"].tolist())

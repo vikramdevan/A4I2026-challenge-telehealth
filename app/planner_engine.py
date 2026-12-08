@@ -12,26 +12,39 @@ from pathlib import Path
 from typing import Any
 from google.cloud import bigquery
 
-_LOCAL_ADC = Path("/Users/boconnor/opt/anaconda3/envs/gcp-hackathon/gcloud/application_default_credentials.json")
-if not os.environ.get("GOOGLE_APPLICATION_CREDENTIALS") and _LOCAL_ADC.is_file():
-    os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = str(_LOCAL_ADC)
 
 PROJECT_ID = os.environ.get("GOOGLE_CLOUD_PROJECT", "qwiklabs-gcp-00-bf8ffd42eeb5")
 DATASET_ID = os.environ.get("A4I_DATASET", "ms_a4i_telehealth")
 BQ_LOCATION = os.environ.get("A4I_LOCATION", "US")
 
+# Tract-Level Simulation Package Costs:
+# Grounded in empirical unit costs from agent.tools.triage_rules:
+# - Mobile Clinic Van ($95,000): $90,000 shared annual van operating cost (Pew / Advisory Board) + $5,000 NEMT coordination
+# - Wireline Broadband ($85,000): Anchor wireline extension subsidy (~16 BSL locations x $5,450/loc, NTIA BEAD MS)
+# - Telehealth Kiosk ($55,000): Turnkey site deployment ($12,000 NM library kiosk hardware + ADA acoustic booth & vitals station)
+# - Cellular Tablet Kit ($35,000): Tract cohort lending bundle (~35 households x $1,020/household, VA OIG benchmark)
 DEFAULT_UNIT_COSTS: dict[str, int] = {
-    "mobile_clinic_van": 95000,
-    "wireline_broadband_subsidy": 85000,
-    "telehealth_kiosk": 55000,
-    "cellular_tablet_kit": 35000,
+    "mobile_clinic_van": 450000,
+    "wireline_broadband_subsidy": 5450,
+    "telehealth_kiosk": 12000,
+    "cellular_tablet_kit": 1020,
+    "chw_navigation": 5000,
 }
 
 INTERVENTION_LABELS: dict[str, str] = {
-    "mobile_clinic_van": "Mobile Clinic Van + NEMT Transport",
-    "wireline_broadband_subsidy": "Fixed Wireline Broadband Subsidy (<25/3 BSLs)",
-    "telehealth_kiosk": "Community Anchor Telehealth Kiosk (FQHC / Library)",
+    "mobile_clinic_van": "Mobile Clinic Health Van",
+    "wireline_broadband_subsidy": "Wireline Broadband Last-Mile Subsidy",
+    "telehealth_kiosk": "Community Telehealth Kiosk",
     "cellular_tablet_kit": "Cellular-Enabled Tablet Lending Kit",
+    "chw_navigation": "Community Health Worker Navigation",
+}
+
+_INTERVENTION_NAME_TO_SLUG: dict[str, str] = {
+    "Mobile Clinic Health Van": "mobile_clinic_van",
+    "Wireline Broadband Last-Mile Subsidy": "wireline_broadband_subsidy",
+    "Community Telehealth Kiosk": "telehealth_kiosk",
+    "Cellular-Enabled Tablet Lending Kit": "cellular_tablet_kit",
+    "Community Health Worker Navigation": "chw_navigation",
 }
 
 FEATURE_LABELS: dict[str, str] = {
@@ -285,11 +298,15 @@ def optimize_allocation_plan(
     unit_costs: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Solves the budget-constrained tract-to-intervention matching problem over MS Delta tracts,
-    returning ranked allocations, counterfactual comparison against the Board's 100%-tablets proposal,
-    and the Post-Output Equity Audit (`audit_*` columns).
+    reusing the unified `handle_planning_request` (and `match_tract_intervention`) logic from
+    `agent/agent.py` and `agent/tools/triage_rules.py`, and returning ranked allocations,
+    counterfactual comparison, and Post-Output Equity Audit (`audit_*` columns).
     """
+    from agent.agent import handle_planning_request
+
     bundle = load_tracts_and_facilities()
     all_tracts = bundle["tracts"]
+    tract_by_geoid = {t["census_tract_geoid"]: t for t in all_tracts}
 
     costs = dict(DEFAULT_UNIT_COSTS)
     if unit_costs:
@@ -304,130 +321,133 @@ def optimize_allocation_plan(
         "wireline_broadband_subsidy": max_wireline_tracts,
     }
 
-    # Filter candidate pool (default: 47 Rural Delta tracts across Leflore, Coahoma, Bolivar, Washington, Sunflower)
-    county_filter = {c.lower().replace(" county", "").strip() for c in counties} if counties else None
-    candidates: list[dict[str, Any]] = []
-    for t in all_tracts:
-        if not include_urban_comparator and t["rural_urban_context"] != "Rural":
-            continue
-        if county_filter:
-            cname = t["county_name"].lower().replace(" county", "").strip()
-            if cname not in county_filter:
-                continue
-        if max_closure_distance_km is not None and float(t.get("nearest_closure_km") or 999.0) > float(max_closure_distance_km):
-            continue
-        candidates.append(t)
+    # Normalize county filter to match BigQuery county_name (e.g. "Leflore" -> "Leflore County")
+    normalized_counties: list[str] | None = None
+    if counties:
+        delta_lookup = {c.lower().replace(" county", "").strip(): c for c in DELTA_COUNTIES}
+        normalized_counties = [
+            delta_lookup.get(c.lower().replace(" county", "").strip(), c.strip())
+            for c in counties
+        ]
 
-    # Evaluate each candidate tract's feasible interventions and cost-effectiveness
-    evaluated: list[dict[str, Any]] = []
-    for t in candidates:
-        res = score_interventions_for_tract(t)
-        ranked_options = sorted(
-            [
-                (iv, sc, sc / (costs[iv] / 50000.0))
-                for iv, sc in res["scores"].items()
-                if sc > 0
-            ],
-            key=lambda x: x[2],  # benefit-per-dollar efficiency weighted by clinical urgency
-            reverse=True,
-        )
-        # Keep natural clinical primary match at top if double-jeopardy (van should not lose to cheaper kiosk in an offline desert!)
-        if t["is_double_jeopardy"] and res["scores"]["mobile_clinic_van"] > 0:
-            ranked_options.sort(key=lambda x: (1 if x[0] == "mobile_clinic_van" else 0, x[2]), reverse=True)
-        elif float(t.get("unserved_bsl_share") or 0) >= 0.305 and res["scores"]["wireline_broadband_subsidy"] > 0:
-            ranked_options.sort(key=lambda x: (1 if x[0] == "wireline_broadband_subsidy" else 0, x[2]), reverse=True)
+    # Delegate intervention matching (match_tract_intervention) and two-phase costing directly
+    # to handle_planning_request in agent/agent.py (excludes Hinds, ranks by actual gap + 1.0
+    # closure boost, funds only gap > 0, lists monitor rows at $0, runs Phase 2 fiber on remainder).
+    agent_plan = handle_planning_request(
+        budget_limit=float(budget_usd),
+        county_filter=normalized_counties,
+    )
 
-        best_priority = ranked_options[0][1] if ranked_options else 0.0
-        evaluated.append({
-            "tract": t,
-            "options": ranked_options,
-            "reasons": res["reasons"],
-            "blocked": res["blocked"],
-            "priority_score": round(best_priority, 3),
-        })
+    phase1_rows = agent_plan.get("phase1_table", [])
+    phase2_rows = agent_plan.get("phase2_fiber_table", [])
+    allocated_by_geoid = {
+        a["census_tract_geoid"]: a for a in agent_plan.get("allocated_tracts", [])
+    }
+    phase2_by_geoid = {r["tract"]: r for r in phase2_rows}
 
-    # Sort tracts by priority urgency descending
-    evaluated.sort(key=lambda x: x["priority_score"], reverse=True)
-
-    remaining_budget = int(budget_usd)
     counts_by_type = {k: 0 for k in DEFAULT_UNIT_COSTS}
     spend_by_type = {k: 0 for k in DEFAULT_UNIT_COSTS}
     allocations: list[dict[str, Any]] = []
     unfunded: list[dict[str, Any]] = []
+    funded_geoids: set[str] = set()
 
-    # Optional minimum kiosks near statutory FQHCs/safety-net clinics
-    assigned_geoids: set[str] = set()
-    if min_kiosk_near_fqhc > 0:
-        fqhc_sorted = sorted(
-            [e for e in evaluated if float(e["tract"].get("nearest_safety_net_km") or 99) <= 10.0],
-            key=lambda e: e["options"][0][1] if e["options"] else 0,
-            reverse=True,
-        )
-        for e in fqhc_sorted:
-            if counts_by_type["telehealth_kiosk"] >= min_kiosk_near_fqhc:
-                break
-            if caps["telehealth_kiosk"] is not None and counts_by_type["telehealth_kiosk"] >= caps["telehealth_kiosk"]:
-                break
-            c = costs["telehealth_kiosk"]
-            if remaining_budget >= c:
-                t = e["tract"]
-                remaining_budget -= c
-                counts_by_type["telehealth_kiosk"] += 1
-                spend_by_type["telehealth_kiosk"] += c
-                assigned_geoids.add(t["census_tract_geoid"])
-                allocations.append(_format_allocated_tract(t, "telehealth_kiosk", c, e["priority_score"], e["reasons"]["telehealth_kiosk"], e["blocked"]))
-
-    # Main greedy-with-fallback allocation pass respecting budget & intervention caps
-    for e in evaluated:
-        t = e["tract"]
-        if t["census_tract_geoid"] in assigned_geoids:
+    for idx, row in enumerate(phase1_rows, start=1):
+        geoid = row["tract"]
+        t = tract_by_geoid.get(geoid)
+        if t is None:
             continue
-        chosen_iv = None
-        for iv, raw_sc, _eff in e["options"]:
-            # Hard rule: in a double-jeopardy desert, never fall back to cellular_tablet_kit (already -999)
-            cap = caps.get(iv)
-            if cap is not None and counts_by_type[iv] >= cap:
-                continue
-            if remaining_budget >= costs[iv]:
-                chosen_iv = iv
-                break
+        if max_closure_distance_km is not None and float(t.get("nearest_closure_km") or 999.0) > float(max_closure_distance_km):
+            continue
 
-        if chosen_iv:
-            c = costs[chosen_iv]
-            remaining_budget -= c
-            counts_by_type[chosen_iv] += 1
-            spend_by_type[chosen_iv] += c
-            assigned_geoids.add(t["census_tract_geoid"])
-            allocations.append(_format_allocated_tract(t, chosen_iv, c, e["priority_score"], e["reasons"][chosen_iv], e["blocked"]))
-        else:
-            best_iv = e["options"][0][0] if e["options"] else "telehealth_kiosk"
+        iv_slug = _INTERVENTION_NAME_TO_SLUG.get(row["intervention"], "chw_navigation")
+        status = row.get("status", "FUNDED")
+        p1_cost = int(round(float(row.get("cost") or 0.0)))
+        p2_info = phase2_by_geoid.get(geoid)
+        p2_cost = int(round(float(p2_info["cost"]))) if p2_info else 0
+        p2_locs = int(p2_info["locations_funded"]) if p2_info else 0
+
+        alloc_rec = allocated_by_geoid.get(geoid, {})
+        justification = alloc_rec.get("justification") or (
+            "monitor: actual checkup gap <= 0; retained due to 25km Delta closure zone "
+            "and capped at CHW navigation/monitoring (ineligible for Tiers 1-4)."
+            if status == "MONITOR"
+            else row.get("reason", "")
+        )
+        priority_score = round(
+            float(row.get("gap") or 0.0) + (1.0 if t.get("within_25km_closure_zone") else 0.0),
+            3,
+        )
+
+        if status == "UNFUNDED_BUDGET_EXCEEDED":
             unfunded.append({
-                "census_tract_geoid": t["census_tract_geoid"],
+                "census_tract_geoid": geoid,
                 "county_name": t["county_name"],
                 "rural_urban_context": t["rural_urban_context"],
-                "predicted_checkup_gap_pct_pts": t["predicted_checkup_gap_pct_pts"],
-                "actual_checkup_gap_pct_pts": t["actual_checkup_gap_pct_pts"],
-                "would_recommend": best_iv,
-                "would_recommend_label": INTERVENTION_LABELS[best_iv],
-                "priority_score": e["priority_score"],
+                "predicted_checkup_gap_pct_pts": float(t.get("predicted_checkup_gap_pct_pts") or 0.0),
+                "actual_checkup_gap_pct_pts": float(t.get("actual_checkup_gap_pct_pts") or 0.0),
+                "would_recommend": iv_slug,
+                "would_recommend_label": INTERVENTION_LABELS.get(iv_slug, row["intervention"]),
+                "priority_score": priority_score,
                 "is_double_jeopardy": t["is_double_jeopardy"],
+                "reason": row.get("reason", "Insufficient remaining budget"),
             })
+            continue
 
-    # Re-sort allocations by priority_score descending and add rank
-    allocations.sort(key=lambda a: a["priority_score"], reverse=True)
-    for idx, a in enumerate(allocations, start=1):
-        a["rank"] = idx
+        formatted = _format_allocated_tract(
+            t,
+            iv_slug,
+            p1_cost,
+            priority_score,
+            justification,
+            {},
+        )
+        formatted["rank"] = len(allocations) + 1
+        formatted["why_matched"] = justification
+        formatted["tier"] = row.get("tier", "")
+        formatted["units"] = row.get("units", 0)
+        formatted["cost_basis"] = row.get("cost_basis", "")
+        formatted["allocation_status"] = status
+        formatted["phase2_fiber_locations"] = p2_locs
+        formatted["phase2_fiber_cost_usd"] = p2_cost
+        if status == "MONITOR":
+            formatted["intervention_label"] = "Community Health Worker Navigation (Monitor)"
+
+        allocations.append(formatted)
+
+        if status == "FUNDED":
+            funded_geoids.add(geoid)
+            counts_by_type[iv_slug] = counts_by_type.get(iv_slug, 0) + 1
+            spend_by_type[iv_slug] = spend_by_type.get(iv_slug, 0) + p1_cost
+
+    # Add Phase 2 fiber counts & spend
+    for p2 in phase2_rows:
+        counts_by_type["wireline_broadband_subsidy"] = counts_by_type.get("wireline_broadband_subsidy", 0) + 1
+        spend_by_type["wireline_broadband_subsidy"] = spend_by_type.get("wireline_broadband_subsidy", 0) + int(round(float(p2["cost"])))
+
+    total_allocated_usd = int(round(float(agent_plan.get("total_spent") or 0.0)))
+    remaining_budget = int(round(float(agent_plan.get("remaining") or 0.0)))
 
     # Counterfactual: "Half the board wants to spend all $1.8M on telehealth tablets"
     rural_tracts = [t for t in all_tracts if t["rural_urban_context"] == "Rural"]
-    naive_tablet_tracts = min(len(rural_tracts), int(budget_usd) // costs["cellular_tablet_kit"])
-    naive_sorted = sorted(rural_tracts, key=lambda t: float(t["predicted_checkup_gap_pct_pts"]), reverse=True)[:naive_tablet_tracts]
-    wasted_tracts = [t for t in naive_sorted if not t["tablet_connectivity_viable"] or t["is_double_jeopardy"]]
-    wasted_usd = len(wasted_tracts) * costs["cellular_tablet_kit"]
+    tablet_unit = costs["cellular_tablet_kit"]
+    naive_sorted = sorted(rural_tracts, key=lambda t: float(t.get("actual_checkup_gap_pct_pts") or 0.0), reverse=True)
+    naive_funded: list[dict[str, Any]] = []
+    naive_spent = 0
+    for t in naive_sorted:
+        tract_tablet_cost = int(round(int(t.get("hh_no_computing_device_count") or 0) * 0.5)) * tablet_unit
+        if naive_spent + tract_tablet_cost <= int(budget_usd):
+            naive_spent += tract_tablet_cost
+            naive_funded.append(t)
+    naive_tablet_tracts = len(naive_funded)
+    wasted_tracts = [t for t in naive_funded if not t["tablet_connectivity_viable"] or t["is_double_jeopardy"]]
+    wasted_usd = sum(
+        int(round(int(t.get("hh_no_computing_device_count") or 0) * 0.5)) * tablet_unit
+        for t in wasted_tracts
+    )
     stranded_households = sum(int(t["hh_no_internet_access_count"] or 0) for t in wasted_tracts)
 
     # Post-output Equity Audit (strictly post-prediction!)
-    funded_tract_objs = [t for t in all_tracts if t["census_tract_geoid"] in assigned_geoids]
+    funded_tract_objs = [t for t in all_tracts if t["census_tract_geoid"] in funded_geoids]
     urban_tracts = [t for t in all_tracts if t["rural_urban_context"] == "Urban Comparator"]
     equity_audit = {
         "funded_priority_tracts": _summarize_cohort(funded_tract_objs, "Funded Priority Tracts"),
@@ -437,29 +457,35 @@ def optimize_allocation_plan(
         "zero_audit_features_in_model": True,
     }
 
-    # County summary
+    # County summary (funded tracts + Phase 2 fiber spend)
     by_county: dict[str, dict[str, Any]] = {}
     for a in allocations:
+        if a.get("allocation_status") != "FUNDED":
+            continue
         cn = a["county_name"]
         if cn not in by_county:
             by_county[cn] = {"county_name": cn, "funded_tracts": 0, "total_spend_usd": 0, "interventions": {}}
         by_county[cn]["funded_tracts"] += 1
-        by_county[cn]["total_spend_usd"] += a["cost_usd"]
+        by_county[cn]["total_spend_usd"] += a["cost_usd"] + a.get("phase2_fiber_cost_usd", 0)
         by_county[cn]["interventions"][a["intervention"]] = by_county[cn]["interventions"].get(a["intervention"], 0) + 1
+        if a.get("phase2_fiber_locations", 0) > 0:
+            by_county[cn]["interventions"]["wireline_broadband_subsidy"] = (
+                by_county[cn]["interventions"].get("wireline_broadband_subsidy", 0) + 1
+            )
 
     return {
         "budget_usd": int(budget_usd),
-        "total_allocated_usd": int(budget_usd) - remaining_budget,
+        "total_allocated_usd": total_allocated_usd,
         "remaining_budget_usd": remaining_budget,
-        "funded_tract_count": len(allocations),
-        "candidate_tract_count": len(candidates),
+        "funded_tract_count": len(funded_geoids),
+        "candidate_tract_count": len(phase1_rows),
         "unit_costs": costs,
         "caps": caps,
         "counts_by_intervention": counts_by_type,
         "spend_by_intervention": spend_by_type,
         "safety_guarantees": {
             "tablets_in_dead_zones": sum(1 for a in allocations if a["intervention"] == "cellular_tablet_kit" and not a["tablet_connectivity_viable"]),
-            "double_jeopardy_funded": sum(1 for a in allocations if a["is_double_jeopardy"]),
+            "double_jeopardy_funded": sum(1 for a in allocations if a.get("allocation_status") == "FUNDED" and a["is_double_jeopardy"]),
             "total_population_reached": sum(int(t["total_population"] or 0) for t in funded_tract_objs),
             "total_households_reached": sum(int(t["total_households"] or 0) for t in funded_tract_objs),
         },
@@ -467,7 +493,7 @@ def optimize_allocation_plan(
             "board_proposal": f"Spend ${budget_usd:,.0f} exclusively on cellular tablet kits across {naive_tablet_tracts} tracts",
             "tracts_where_tablets_fail": len(wasted_tracts),
             "wasted_grant_dollars_usd": wasted_usd,
-            "wasted_share_pct": round(100.0 * wasted_usd / max(1, naive_tablet_tracts * costs["cellular_tablet_kit"]), 1),
+            "wasted_share_pct": round(100.0 * wasted_usd / max(1, naive_spent), 1),
             "offline_households_stranded": stranded_households,
             "example_failed_tracts": [
                 {
@@ -484,6 +510,13 @@ def optimize_allocation_plan(
         "equity_audit": equity_audit,
         "allocations": allocations,
         "unfunded_tracts": unfunded[:20],
+        # Phased summary keys mirrored from agent/agent.py handle_planning_request
+        "vans_needed": agent_plan.get("vans_needed", 0),
+        "total_phase1_usd": int(round(float(agent_plan.get("total_phase1") or 0.0))),
+        "total_phase2_usd": int(round(float(agent_plan.get("total_phase2") or 0.0))),
+        "phase1_table": phase1_rows,
+        "phase2_fiber_table": phase2_rows,
+        "tier_counts": agent_plan.get("tier_counts", {}),
     }
 
 

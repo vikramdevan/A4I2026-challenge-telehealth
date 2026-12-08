@@ -239,14 +239,36 @@ def handle_planning_request(
         radius_km=max_closure_distance_km if max_closure_distance_km else 25.0
     )
 
+    import math
+    try:
+        from agent.tools.triage_rules import UNSERVED_BSL_P67
+    except ImportError:
+        from tools.triage_rules import UNSERVED_BSL_P67
+
+    VAN_ANNUAL_COST = 450000.0
+    VAN_TRACTS_PER_UNIT = 5
+    TABLET_UNIT_COST = 1020.0
+    TABLET_UPTAKE_RATE = 0.5
+    KIOSK_UNIT_COST = 12000.0
+    CHW_UNIT_COST = 5000.0
+    FIBER_UNIT_COST = 5450.0
+
     allocated = []
     unfunded = []
+    monitored = []
+    phase1_table = []
+    funded_van_tracts = []
+    spent_phase1 = 0.0
+    tier_counts: Dict[str, int] = {}
+
+    # 3. Phase 1: Match interventions and allocate budget in priority order
     spent = 0.0
     tablet_count = 0
 
     for t in tracts:
         geoid = t["census_tract_geoid"]
         pred_gap = float(t.get("predicted_gap_pct_pts") or 0.0)
+        actual_gap = float(t.get("actual_gap_pct_pts") or 0.0)
         top_barriers = [
             t.get("top_barrier_1"),
             t.get("top_barrier_2"),
@@ -257,7 +279,10 @@ def handle_planning_request(
         no_dev = float(t.get("no_device_share") or 0.0)
         no_veh = float(t.get("no_vehicle_share") or 0.0)
         nearest_fqhc = float(t.get("nearest_safety_net_km") or 999.0)
-        is_closure = closure_map.get(geoid, False)
+        is_closure = bool(closure_map.get(geoid, False))
+        uninsured_pct = t.get("uninsured_adults_pct")
+        no_dev_count = int(t.get("hh_no_computing_device_count") or 0)
+        unserved_bsl_count = int(t.get("unserved_bsl_under_25_3_count") or 0)
 
         if max_closure_distance_km and not is_closure:
             continue
@@ -270,12 +295,13 @@ def handle_planning_request(
             no_device_share=no_dev,
             no_vehicle_share=no_veh,
             nearest_fqhc_km=nearest_fqhc,
-            closure_within_25km=is_closure
+            closure_within_25km=is_closure,
+            actual_gap_pct_pts=actual_gap,
+            uninsured_adults_pct=uninsured_pct,
+            unserved_bsl_count=unserved_bsl_count,
         )
 
-        cost = decision["unit_cost"]
-
-        # Enforce tablet caps if specified
+        # Enforce tablet caps if specified (from main)
         if max_tablet_tracts is not None and decision["intervention"] == "Cellular-Enabled Tablet Lending Kit":
             if tablet_count >= max_tablet_tracts:
                 decision = {
@@ -284,31 +310,136 @@ def handle_planning_request(
                     "unit_cost": INTERVENTION_COSTS["Community Health Worker Navigation"],
                     "justification": f"Tablet cap reached ({max_tablet_tracts}); redirected to preventive care navigation."
                 }
-                cost = decision["unit_cost"]
             else:
                 tablet_count += 1
+
+        tier = decision["tier"]
+        interv = decision["intervention"]
+        is_monitor = (actual_gap <= 0.0) or (decision.get("status_note") == "monitor")
+
+        if interv == "Mobile Clinic Health Van":
+            current_vans = math.ceil(len(funded_van_tracts) / VAN_TRACTS_PER_UNIT)
+            next_vans = math.ceil((len(funded_van_tracts) + 1) / VAN_TRACTS_PER_UNIT)
+            new_vans_triggered = next_vans - current_vans
+            cost = new_vans_triggered * VAN_ANNUAL_COST
+            units = new_vans_triggered
+            if new_vans_triggered > 0:
+                cost_basis = "Assumed: $450,000/yr van covering up to 5 tracts (Advisory Board via Pew)"
+            else:
+                cost_basis = "Assumed: $0 incremental (shared $450,000/yr van, Advisory Board via Pew)"
+        elif interv == "Cellular-Enabled Tablet Lending Kit":
+            units = int(round(no_dev_count * TABLET_UPTAKE_RATE))
+            cost = units * TABLET_UNIT_COST
+            cost_basis = "Assumed: $1,020/household x 50% uptake of no-device households (VA OIG)"
+        elif interv == "Community Telehealth Kiosk":
+            units = 1
+            cost = KIOSK_UNIT_COST
+            cost_basis = "Assumed: $12,000/kiosk (NM libraries)"
+        elif interv == "Community Health Worker Navigation":
+            if is_monitor:
+                units = 0
+                cost = 0.0
+                cost_basis = "Assumed: $0 (monitor only; actual gap <= 0, listed not funded)"
+            else:
+                units = 1
+                cost = CHW_UNIT_COST
+                cost_basis = "Assumed: $5,000/tract (team estimate, unsourced)"
+        elif interv == "Wireline Broadband Last-Mile Subsidy":
+            units = unserved_bsl_count
+            cost = units * FIBER_UNIT_COST
+            cost_basis = "Assumed: $5,450/location (NTIA BEAD MS)"
+        else:
+            units = 1
+            cost = float(decision["unit_cost"])
+            cost_basis = decision.get("cost_basis", "")
 
         record = {
             "census_tract_geoid": geoid,
             "county_name": t.get("county_name", "Unknown"),
             "predicted_checkup_gap_pct_pts": pred_gap,
-            "actual_checkup_gap_pct_pts": float(t.get("actual_gap_pct_pts") or 0.0),
+            "actual_checkup_gap_pct_pts": actual_gap,
             "top_barrier": t.get("top_barrier_1"),
             "top_barrier_weight": float(t.get("barrier_1_weight") or 0.0),
-            "intervention_tier": decision["tier"],
-            "intervention": decision["intervention"],
+            "intervention_tier": tier,
+            "intervention": interv,
+            "units": units,
             "unit_cost_usd": cost,
+            "cost_basis": cost_basis,
             "justification": decision["justification"]
         }
 
-        if spent + cost <= budget_limit:
-            spent += cost
+        phase1_row = {
+            "tract": geoid,
+            "county": t.get("county_name", "Unknown"),
+            "gap": actual_gap,
+            "tier": tier,
+            "intervention": interv,
+            "units": units,
+            "cost": cost,
+            "cost_basis": cost_basis,
+        }
+
+        if is_monitor:
+            record["allocation_status"] = "MONITOR"
+            phase1_row["status"] = "MONITOR"
+            monitored.append(record)
+            tier_counts["Monitor (CHW, $0)"] = tier_counts.get("Monitor (CHW, $0)", 0) + 1
+        elif spent_phase1 + cost <= budget_limit:
+            spent_phase1 += cost
             record["allocation_status"] = "FUNDED"
+            phase1_row["status"] = "FUNDED"
             allocated.append(record)
+            tier_counts[tier] = tier_counts.get(tier, 0) + 1
+            if interv == "Mobile Clinic Health Van":
+                funded_van_tracts.append(t)
         else:
             record["allocation_status"] = "UNFUNDED_BUDGET_EXCEEDED"
+            record["unfunded_reason"] = (
+                f"Requires ${cost:,.0f}, exceeds remaining budget ${budget_limit - spent_phase1:,.0f}"
+            )
+            phase1_row["status"] = "UNFUNDED_BUDGET_EXCEEDED"
+            phase1_row["reason"] = record["unfunded_reason"]
             unfunded.append(record)
 
+        phase1_table.append(phase1_row)
+
+    vans_needed = math.ceil(len(funded_van_tracts) / VAN_TRACTS_PER_UNIT) if funded_van_tracts else 0
+
+    # 3b. Phase 2: Fiber anchor builds for funded van tracts with unserved_bsl_share >= p67
+    remaining_after_p1 = budget_limit - spent_phase1
+    phase2_fiber_table = []
+    spent_phase2 = 0.0
+    remaining = remaining_after_p1
+
+    p2_candidates = [
+        t for t in funded_van_tracts
+        if float(t.get("unserved_bsl_share") or 0.0) >= UNSERVED_BSL_P67
+    ]
+    p2_candidates.sort(key=lambda x: float(x.get("actual_gap_pct_pts") or 0.0), reverse=True)
+
+    for c in p2_candidates:
+        if remaining < FIBER_UNIT_COST:
+            break
+        unserved_cnt = int(c.get("unserved_bsl_under_25_3_count") or 0)
+        locs_funded = min(unserved_cnt, math.floor(remaining / FIBER_UNIT_COST))
+        if locs_funded > 0:
+            p2_cost = locs_funded * FIBER_UNIT_COST
+            spent_phase2 += p2_cost
+            remaining -= p2_cost
+            phase2_fiber_table.append({
+                "tract": c["census_tract_geoid"],
+                "county": c.get("county_name", "Unknown"),
+                "gap": float(c.get("actual_gap_pct_pts") or 0.0),
+                "unserved_bsl_share": float(c.get("unserved_bsl_share") or 0.0),
+                "unserved_bsl_total": unserved_cnt,
+                "locations_funded": locs_funded,
+                "cost": p2_cost,
+                "cost_basis": "Assumed: $5,450/location (NTIA BEAD MS)",
+            })
+
+    total_spent = spent_phase1 + spent_phase2
+
+    # 4. Run post-hoc equity audit on funded tracts
     funded_geoids = [a["census_tract_geoid"] for a in allocated]
     audit_res = run_post_output_equity_audit(
         project_id=project_id,
@@ -320,13 +451,21 @@ def handle_planning_request(
         "status": "SUCCESS",
         "system_role": "Mississippi Rural Health & Digital Equity Planning Assistant",
         "budget_limit": budget_limit,
-        "total_allocated": spent,
-        "remaining_budget": budget_limit - spent,
+        "total_allocated": total_spent,
+        "remaining_budget": remaining,
         "total_tracts_evaluated": len(tracts),
         "funded_tract_count": len(allocated),
         "unfunded_tract_count": len(unfunded),
         "allocated_tracts": allocated,
-        "equity_audit": audit_res
+        "equity_audit": audit_res,
+        "phase1_table": phase1_table,
+        "phase2_fiber_table": phase2_fiber_table,
+        "vans_needed": vans_needed,
+        "total_phase1": spent_phase1,
+        "total_phase2": spent_phase2,
+        "total_spent": total_spent,
+        "remaining": remaining,
+        "tier_counts": tier_counts,
     }
 
 
