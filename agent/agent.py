@@ -34,14 +34,13 @@ except ImportError:
     except ImportError:
         from bq_client import get_bq_client
 
-# Unified simulation engine (app/planner_engine.py)
+# Model diagnostics helper (app/planner_engine.py)
 try:
-    from app.planner_engine import optimize_allocation_plan, get_model_diagnostics
+    from app.planner_engine import get_model_diagnostics
 except Exception:
     try:
-        from planner_engine import optimize_allocation_plan, get_model_diagnostics
+        from planner_engine import get_model_diagnostics
     except Exception:
-        optimize_allocation_plan = None
         get_model_diagnostics = None
 
 # Google ADK Agent loader compatibility
@@ -171,58 +170,10 @@ def handle_planning_request(
 ) -> Dict[str, Any]:
     """
     Executes the end-to-end planning workflow:
-    1. Uses unified planner engine when available (matching interactive UI simulation)
-    2. Fallback: runs ML.EXPLAIN_PREDICT against BigQuery ML checkup_gap_model, matches interventions,
-       allocates within budget ceiling, and runs post-hoc demographic equity audit.
+    Runs ML.EXPLAIN_PREDICT against BigQuery ML checkup_gap_model, matches interventions
+    via deterministic triage rules, allocates Phase 1 & Phase 2 within budget ceiling,
+    and runs post-hoc demographic equity audit.
     """
-    # 1. Primary path: Unified simulation engine (guarantees chat matches UI dashboard)
-    if optimize_allocation_plan is not None:
-        try:
-            plan = optimize_allocation_plan(
-                budget_usd=int(budget_limit),
-                include_urban_comparator=include_urban_comparator,
-                counties=county_filter,
-                max_closure_distance_km=max_closure_distance_km,
-                max_tablet_tracts=max_tablet_tracts,
-                max_kiosk_tracts=max_kiosk_tracts,
-                max_van_tracts=max_van_tracts,
-                max_wireline_tracts=max_wireline_tracts,
-                min_kiosk_near_fqhc=min_kiosk_near_fqhc,
-            )
-            allocations_formatted = []
-            for a in plan.get("allocations", []):
-                allocations_formatted.append({
-                    "census_tract_geoid": a["census_tract_geoid"],
-                    "county_name": a["county_name"],
-                    "predicted_checkup_gap_pct_pts": a["predicted_gap_pct_pts"],
-                    "actual_checkup_gap_pct_pts": a.get("actual_gap_pct_pts", 0.0),
-                    "top_barrier": a.get("top_driver_feature"),
-                    "top_barrier_weight": a.get("top_driver_weight", 0.0),
-                    "intervention": a["intervention_label"],
-                    "unit_cost_usd": a["cost_usd"],
-                    "justification": a["why_matched"],
-                    "allocation_status": "FUNDED",
-                })
-
-            return {
-                "status": "SUCCESS",
-                "system_role": "Mississippi Rural Health & Digital Equity Planning Assistant",
-                "budget_limit": plan["budget_usd"],
-                "total_allocated": plan["total_allocated_usd"],
-                "remaining_budget": plan["remaining_budget_usd"],
-                "total_tracts_evaluated": plan["candidate_tract_count"],
-                "funded_tract_count": plan["funded_tract_count"],
-                "counts_by_intervention": plan["counts_by_intervention"],
-                "spend_by_intervention": plan["spend_by_intervention"],
-                "safety_guarantees": plan["safety_guarantees"],
-                "naive_all_tablets_counterfactual": plan["naive_all_tablets_counterfactual"],
-                "allocated_tracts": allocations_formatted,
-                "equity_audit": plan["equity_audit"],
-            }
-        except Exception:
-            pass
-
-    # 2. Fallback path: Standalone triage_rules execution
     project_id = GOOGLE_CLOUD_PROJECT
     dataset_id = BIGQUERY_DATASET
 
